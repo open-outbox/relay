@@ -13,6 +13,8 @@ import (
 	"time"
 
 	dockercontainer "github.com/moby/moby/api/types/container"
+	"github.com/open-outbox/relay/internal/container"
+	"github.com/open-outbox/relay/internal/relay"
 	"github.com/stretchr/testify/require"
 	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/consul"
@@ -171,4 +173,28 @@ func startRedis(ctx context.Context) (string, testcontainers.Container, error) {
 	}
 	endpoint, err := c.Endpoint(ctx, "")
 	return "redis://" + endpoint, c, err
+}
+
+// startEngine builds the DI container from the current environment and
+// starts the engine in the background, with whichever publisher
+// PUBLISHER_TYPE selects.
+func startEngine(ctx context.Context, t *testing.T) {
+	t.Helper()
+	di, err := container.BuildContainer(ctx)
+	require.NoError(t, err)
+
+	err = di.Invoke(func(engine *relay.Engine) {
+		go func() { _ = engine.Start(ctx) }()
+	})
+	require.NoError(t, err)
+}
+
+// startEngineFor starts the engine from the current environment. The
+// engine is stopped when the returned context expires or the test ends.
+func startEngineFor(t *testing.T, timeout time.Duration) context.Context {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	t.Cleanup(cancel)
+	startEngine(ctx, t)
+	return ctx
 }

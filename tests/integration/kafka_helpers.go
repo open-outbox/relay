@@ -69,18 +69,6 @@ func setKafkaRelayEnv(t *testing.T, pgConnStr, kafkaBrokers string) {
 	setRelayEnv(t, pgConnStr, "kafka", kafkaBrokers)
 }
 
-// startKafkaEngine builds the DI container and starts the engine in the background.
-func startKafkaEngine(ctx context.Context, t *testing.T) {
-	t.Helper()
-	di, err := container.BuildContainer(ctx)
-	require.NoError(t, err)
-
-	err = di.Invoke(func(engine *relay.Engine) {
-		go func() { _ = engine.Start(ctx) }()
-	})
-	require.NoError(t, err)
-}
-
 // setFailFastKafkaEnv makes a failing publish surface quickly, and pushes the
 // retry far enough out that the event is not re-claimed during the test.
 func setFailFastKafkaEnv(t *testing.T) {
@@ -113,16 +101,6 @@ func assertPublisherPing(t *testing.T, check func(t *testing.T, err error)) {
 	}))
 }
 
-// startKafkaEngineFor starts the engine from the current environment. The
-// engine is stopped when the returned context expires or the test ends.
-func startKafkaEngineFor(t *testing.T, timeout time.Duration) context.Context {
-	t.Helper()
-	ctx, cancel := context.WithTimeout(context.Background(), timeout)
-	t.Cleanup(cancel)
-	startKafkaEngine(ctx, t)
-	return ctx
-}
-
 func insertKafkaEvent(t *testing.T, db *sql.DB, topic string) uuid.UUID {
 	t.Helper()
 	eventID := uuid.New()
@@ -145,7 +123,7 @@ func assertDelivered(
 	topic string,
 ) {
 	t.Helper()
-	ctx := startKafkaEngineFor(t, 60*time.Second)
+	ctx := startEngineFor(t, 60*time.Second)
 
 	eventID := insertKafkaEvent(t, db, topic)
 
@@ -183,7 +161,7 @@ func assertEngineHoldsEvent(t *testing.T, db *sql.DB, topic string) {
 	t.Setenv("PUBLISHER_CONNECT_RETRY_INTERVAL", "1s")
 
 	eventID := insertKafkaEvent(t, db, topic)
-	ctx := startKafkaEngineFor(t, 4*time.Second)
+	ctx := startEngineFor(t, 4*time.Second)
 	<-ctx.Done()
 
 	var (
