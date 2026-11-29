@@ -33,7 +33,7 @@ type Publisher struct {
 // They are stored together, so a reader never sees one without the other.
 type session struct {
 	conn *nats.Conn
-	js   nats.JetStreamContext
+	js   jetstream.JetStream
 }
 
 var (
@@ -87,7 +87,7 @@ func (n *Publisher) Connect(_ context.Context) error {
 	if err != nil {
 		return fmt.Errorf("nats connection failed: %w", err)
 	}
-	js, err := nc.JetStream()
+	js, err := jetstream.New(nc)
 	if err != nil {
 		nc.Close()
 		return fmt.Errorf("failed to load JetStream: %w", err)
@@ -102,10 +102,14 @@ func (n *Publisher) Connect(_ context.Context) error {
 // It automatically sets the "Nats-Msg-Id" header using the Event ID to enable
 // JetStream's built-in idempotent publishing (message deduplication).
 //
-// If there is no open connection or the publish fails, it returns a
-// relay.PublishError, classifying the failure as retryable based on
-// NATS-specific error codes.
+// If the event type is not a valid subject, there is no open connection or
+// the publish fails, it returns a relay.PublishError, classified by
+// isNatsErrorRetryable.
 func (n *Publisher) Publish(ctx context.Context, event relay.Event) error {
+	if err := validateSubject(event.Type); err != nil {
+		return &relay.PublishError{Err: err, IsRetryable: false, Code: "INVALID_SUBJECT"}
+	}
+
 	s := n.session.Load()
 	if s == nil || s.conn.IsClosed() {
 		// Retryable: the engine reconnects after its next failed health check.
@@ -124,28 +128,66 @@ func (n *Publisher) Publish(ctx context.Context, event relay.Event) error {
 	pubCtx, cancel := context.WithTimeout(ctx, n.publishTimeout)
 	defer cancel()
 
-	_, err = s.js.PublishMsg(msg, nats.Context(pubCtx))
-
-	if err != nil {
+	if _, err := s.js.PublishMsg(pubCtx, msg); err != nil {
 		return &relay.PublishError{
 			Err:         fmt.Errorf("jetstream publish failed: %w", err),
 			IsRetryable: isNatsErrorRetryable(err),
-			Code:        "NATS_JS_PUBLISH_ERROR",
+			Code:        publishErrorCode(err),
 		}
 	}
+	return nil
+}
 
+// publishErrorCode names a failed publish for last_error and metrics.
+func publishErrorCode(err error) string {
+	// No stream listens on the subject, or JetStream is disabled for the
+	// account: the two look the same at publish time.
+	if errors.Is(err, jetstream.ErrNoStreamResponse) {
+		return "NATS_NO_STREAM"
+	}
+	return "NATS_JS_PUBLISH_ERROR"
+}
+
+// validateSubject rejects event types that are not a single literal NATS
+// subject. The client only checks for whitespace, so wildcards and empty
+// tokens would otherwise reach the server and fail as retryable errors.
+func validateSubject(subject string) error {
+	if subject == "" {
+		return errors.New("event type is empty, so there is no subject to publish to")
+	}
+	for token := range strings.SplitSeq(subject, ".") {
+		switch {
+		case token == "":
+			return fmt.Errorf("subject %q has an empty token", subject)
+		case token == "*" || token == ">":
+			return fmt.Errorf(
+				"subject %q contains a wildcard, which cannot be published to",
+				subject,
+			)
+		case strings.ContainsAny(token, " \t\r\n"):
+			return fmt.Errorf("subject %q contains whitespace", subject)
+		}
+	}
 	return nil
 }
 
 const (
 	msgIDHeader        = "Nats-Msg-Id"
 	partitionKeyHeader = "X-Partition-Key"
+	// batchHeaderPrefix starts the headers of JetStream batch publishing
+	// (Nats-Batch-Id, Nats-Batch-Sequence, Nats-Batch-Commit). The relay
+	// publishes one message at a time, so they can only come from the user.
+	batchHeaderPrefix = "Nats-Batch-"
 )
 
 // newMsg maps an event to a NATS message. The relay's own headers replace
 // user headers of the same name, in any case: NATS header names are
 // case-sensitive, so "nats-msg-id" would otherwise be sent next to
 // "Nats-Msg-Id" instead of replacing it.
+//
+// Batch headers are rejected rather than dropped: the producer expects the
+// event to be stored atomically with others, and publishing it alone would
+// break that without any sign of a problem.
 func newMsg(event relay.Event) (*nats.Msg, error) {
 	userHeaders, err := event.HeaderMap()
 	if err != nil {
@@ -160,6 +202,12 @@ func newMsg(event relay.Event) (*nats.Msg, error) {
 		if err := validateHeaderName(key); err != nil {
 			return nil, relay.InvalidHeadersError(err)
 		}
+		if hasPrefixFold(key, batchHeaderPrefix) {
+			return nil, relay.InvalidHeadersError(fmt.Errorf(
+				"header %q is reserved for JetStream batch publishing, "+
+					"which the relay does not support", key,
+			))
+		}
 		if strings.EqualFold(key, msgIDHeader) ||
 			(pkey != "" && strings.EqualFold(key, partitionKeyHeader)) {
 			continue
@@ -172,6 +220,11 @@ func newMsg(event relay.Event) (*nats.Msg, error) {
 		msg.Header.Set(partitionKeyHeader, pkey)
 	}
 	return msg, nil
+}
+
+// hasPrefixFold reports whether s starts with prefix, ignoring case.
+func hasPrefixFold(s, prefix string) bool {
+	return len(s) >= len(prefix) && strings.EqualFold(s[:len(prefix)], prefix)
 }
 
 // validateHeaderName rejects names that would corrupt the header block,
@@ -219,12 +272,67 @@ func (n *Publisher) Ping(_ context.Context) error {
 	return nil
 }
 
-// isNatsErrorRetryable evaluates whether a NATS error should trigger a retry attempt.
-// It considers network timeouts and connection issues as retryable, while marking
-// permanent failures like authorization errors, invalid subjects, or payload
-// limit violations as non-retryable.
-func isNatsErrorRetryable(err error) bool {
+// permanentErrorCodes are the JetStream API errors a publish returns when
+// the message itself can never be stored: something in its payload or
+// headers is invalid, or asks for a feature the stream has turned off. Each
+// affects only the event that caused it, so marking it dead lets every other
+// event keep flowing.
+//
+// Errors that would hit every event, such as a missing stream or disabled
+// JetStream, are not listed: they stay retryable, so a configuration mistake
+// does not move the whole outbox to DEAD.
+//
+// Codes the jetstream package exports use its constants. The others are
+// numbers, named after the server's constants in nats-server's errors.json.
+//
+// A retry after a lost ack is not affected by the header checks:
+// the server answers a Nats-Msg-Id it has already stored with a duplicate
+// ack before it checks them, as long as the retry falls inside the stream's
+// duplicate window.
+var permanentErrorCodes = map[jetstream.ErrorCode]struct{}{
+	// Size limits.
+	jetstream.JSErrCodeStreamMessageExceedsMaximum: {}, // larger than the stream's max_msg_size
+	10097: {}, // JSStreamHeaderExceedsMaximumErr: headers larger than 64 KB
 
+	// Nats-Expected-* headers that do not match the stream.
+	10060: {}, // JSStreamNotMatchErr: Nats-Expected-Stream
+	10070: {}, // JSStreamWrongLastMsgIDErrF: Nats-Expected-Last-Msg-Id
+	jetstream.JSErrCodeStreamWrongLastSequence:         {}, // Nats-Expected-Last-(Subject-)Sequence
+	jetstream.JSErrCodeStreamWrongLastSequenceConstant: {}, // the same, on replicated streams
+	10193: {}, // JSStreamExpectedLastSeqPerSubjectInvalid: subject given without a sequence
+
+	// Per-message TTL (Nats-TTL).
+	10165: {}, // JSMessageTTLInvalidErr
+	10166: {}, // JSMessageTTLDisabledErr
+
+	// Counters (Nats-Incr).
+	10168: {}, // JSMessageIncrDisabledErr
+	10169: {}, // JSMessageIncrMissingErr
+	10170: {}, // JSMessageIncrPayloadErr
+	10171: {}, // JSMessageIncrInvalidErr
+
+	// Message schedules (Nats-Schedule-*).
+	jetstream.JSErrCodeMessageSchedulesDisabled: {},
+	jetstream.JSErrCodeSchedulePatternInvalid:   {},
+	jetstream.JSErrCodeScheduleTargetInvalid:    {},
+	jetstream.JSErrCodeScheduleTTLInvalid:       {},
+	jetstream.JSErrCodeScheduleRollupInvalid:    {},
+	jetstream.JSErrCodeScheduleSourceInvalid:    {},
+	10212:                                       {}, // JSMessageSchedulesSchedulerInvalidErr
+	10223:                                       {}, // JSMessageSchedulesTimeZoneInvalidErr
+
+	// Nats-Stream-Source on a message that was not sourced from another stream.
+	10227: {}, // JSMessageSourceHdrNotAllowedErr
+}
+
+// isNatsErrorRetryable reports whether publishing the same event again can
+// succeed.
+//
+// Only errors caused by the message itself are permanent. Everything else,
+// including a missing stream, disabled JetStream and permission errors, can
+// be fixed without changing the event, so it stays retryable, as it does for
+// Kafka.
+func isNatsErrorRetryable(err error) bool {
 	if err == nil {
 		return false
 	}
@@ -233,41 +341,20 @@ func isNatsErrorRetryable(err error) bool {
 		return true
 	}
 
-	// Handle JetStream API Errors
 	var jsErr jetstream.JetStreamError
 	if errors.As(err, &jsErr) {
-		apiErr := jsErr.APIError()
-		if apiErr != nil {
-			switch apiErr.ErrorCode {
-			case jetstream.JSErrCodeStreamNotFound,
-				jetstream.JSErrCodeJetStreamNotEnabled,
-				jetstream.JSErrCodeJetStreamNotEnabledForAccount,
-				jetstream.JSErrCodeBadRequest:
-				return false
-			}
+		if apiErr := jsErr.APIError(); apiErr != nil {
+			_, permanent := permanentErrorCodes[apiErr.ErrorCode]
+			return !permanent
 		}
+		return true
 	}
 
 	switch {
-	// --- Security & Permissions (Human intervention required) ---
-	case errors.Is(err, nats.ErrAuthorization),
-		errors.Is(err, nats.ErrAuthExpired),
-		errors.Is(err, nats.ErrPermissionViolation),
-		errors.Is(err, nats.ErrAccountAuthExpired):
-		return false
-	// --- Logic & Argument Errors (Code bugs) ---
-	case errors.Is(err, nats.ErrBadSubject),
-		errors.Is(err, nats.ErrInvalidMsg),
-		errors.Is(err, nats.ErrInvalidArg),
-		errors.Is(err, nats.ErrBadTimeout),
-		errors.Is(err, nats.ErrJsonParse):
-		return false
-
-	// --- Protocol/Payload Limits (Requires server config change) ---
 	case errors.Is(err, nats.ErrMaxPayload),
-		errors.Is(err, nats.ErrHeadersNotSupported),
+		errors.Is(err, nats.ErrBadSubject),
 		errors.Is(err, nats.ErrBadHeaderMsg),
-		errors.Is(err, nats.ErrNkeysNotSupported):
+		errors.Is(err, nats.ErrInvalidMsg):
 		return false
 	}
 

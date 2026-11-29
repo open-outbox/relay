@@ -105,7 +105,7 @@ func TestKafka_UnknownTopic_SchedulesRetry(t *testing.T) {
 		eventID, "this.topic.does.not.exist")
 	require.NoError(t, err)
 
-	startKafkaEngine(ctx, t)
+	startEngine(ctx, t)
 
 	var (
 		status      string
@@ -160,7 +160,7 @@ func TestKafka_OversizedMessage_MarksEventDead(t *testing.T) {
 	)
 	require.NoError(t, err)
 
-	startKafkaEngine(ctx, t)
+	startEngine(ctx, t)
 
 	var (
 		status    string
@@ -199,7 +199,7 @@ func TestKafka_BrokerUnavailable_SchedulesRetry(t *testing.T) {
 	t.Setenv("KAFKA_READ_TIMEOUT", "2s")
 	t.Setenv("RETRY_BASE_DELAY", "1m")
 
-	startKafkaEngine(ctx, t)
+	startEngine(ctx, t)
 
 	// Deliver a warm-up event first, so we know the engine is connected
 	// before the broker goes away.
