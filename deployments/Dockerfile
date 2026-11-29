@@ -1,5 +1,5 @@
 # --- Stage 1: Build ---
-FROM --platform=$BUILDPLATFORM golang:1.25.5-bookworm AS builder
+FROM --platform=$BUILDPLATFORM golang:1.27.4-bookworm AS builder
 
 ARG TARGETOS
 ARG TARGETARCH
