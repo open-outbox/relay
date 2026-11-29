@@ -17,6 +17,7 @@ import (
 	"github.com/open-outbox/relay/internal/relay"
 	redis_go "github.com/redis/go-redis/v9"
 	"github.com/stretchr/testify/require"
+	"github.com/testcontainers/testcontainers-go"
 	"github.com/testcontainers/testcontainers-go/modules/redis"
 )
 
@@ -116,6 +117,21 @@ func setupNats(t *testing.T) (*nats_go.Conn, string) {
 	t.Cleanup(nc.Close)
 
 	return nc, url
+}
+
+// setupNatsContainer starts a JetStream server of the test's own and also
+// returns the container, so tests can pause or stop it without affecting the
+// others. The container is removed when the test ends.
+func setupNatsContainer(t *testing.T) (string, testcontainers.Container) {
+	t.Helper()
+	url, c, err := startNats(context.Background())
+	t.Cleanup(func() {
+		if c != nil {
+			terminate(c)
+		}
+	})
+	require.NoError(t, err)
+	return url, c
 }
 
 // setupRedis returns a client connected to the shared Redis server, and its

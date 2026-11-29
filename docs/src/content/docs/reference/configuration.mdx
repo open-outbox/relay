@@ -321,16 +321,18 @@ These settings only apply when `PUBLISHER_TYPE="nats"`.
 Default: 5s
 
 The maximum amount of time the Relay will wait for an acknowledgment from the NATS server
-(or JetStream) before timing out the request.
+(or JetStream) before timing out the request. Must be greater than zero.
 
 ---
 
 ### `NATS_CONNECTION_TIMEOUT`
 <Badge variant="default" text="Optional"></Badge> <Badge variant="default" text="Duration"></Badge>
 
-Default: 10s
+Default: 5s
 
-The deadline for the initial TCP handshake and protocol negotiation with the NATS server.
+The deadline for the initial TCP handshake and protocol negotiation with the NATS server. It also limits
+each health check, which makes one round trip to the server: if the server doesn't answer within this
+time, the Relay pauses until it does. Must be greater than zero.
 
 ---
 

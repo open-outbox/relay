@@ -148,7 +148,8 @@ type Config struct {
 	NatsPublishTimeout time.Duration `mapstructure:"NATS_PUBLISH_TIMEOUT"`
 
 	// NatsConnectionTimeout is the maximum time to wait for the initial connection
-	// and handshake with the NATS server.
+	// and handshake with the NATS server, and for the round trip of each health
+	// check.
 	//	Default: 5s
 	NatsConnectionTimeout time.Duration `mapstructure:"NATS_CONNECTION_TIMEOUT"`
 

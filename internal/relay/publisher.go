@@ -46,5 +46,8 @@ type Publisher interface {
 	// Ping verifies the connectivity to the message broker (e.g., Kafka, NATS).
 	// It ensures the publisher is authenticated and capable of sending messages.
 	// It must only check, never reconnect: the HTTP readiness probe calls it too.
+	// It must return within a bounded time, using the transport's own
+	// timeouts, even when ctx has no deadline: the engine sets none, since
+	// only the publisher knows how long a check can take.
 	Ping(ctx context.Context) error
 }
