@@ -30,7 +30,7 @@ jobs:
       - name: Setup Go
         uses: actions/setup-go@v5
         with:
-          go-version: '1.25.5'
+          go-version: '1.27.4'
           cache-dependency-path: go.sum
 
       - name: Install gomarkdoc

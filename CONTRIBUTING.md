@@ -10,7 +10,7 @@ Before starting development make sure you have the following setup.
 
 ### Prerequisites
 
-* **Go 1.22+**: The core runtime for the relay.
+* **Go 1.27+**: The core runtime for the relay.
 * **Docker & Docker Compose**: Essential for running integration tests against real instances of Postgres, Kafka, and NATS.
 * **GNU Make** : Used to orchestrate builds, environment setup, and lifecycle management.
 
