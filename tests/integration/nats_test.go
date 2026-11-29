@@ -137,9 +137,9 @@ func TestNats_PublisherErrorHandling(t *testing.T) {
 		err := db.QueryRow("SELECT attempts, status FROM openoutbox_events WHERE event_id = $1", eventID).
 			Scan(&attempts, &status)
 
-		// We want to see attempts > 0 and status still PENDING (or DELIVERING)
-		return err == nil && attempts > 0 && status != "DELIVERED"
-	}, 5*time.Second, 50*time.Millisecond, "Engine should record failure when NATS reject publish")
+		// A missing stream can be created later, so the event is retried.
+		return err == nil && attempts > 0 && status == "PENDING"
+	}, 5*time.Second, 50*time.Millisecond, "a missing stream must be retried, not killed")
 }
 
 // TestNats_RecoversAfterRepeatedAuthFailures checks that the publisher
@@ -293,4 +293,68 @@ func TestNats_ConcurrentUseDuringConnect(t *testing.T) {
 	require.NoError(t, pub.Connect(ctx), "a second Connect is a no-op")
 	<-done
 	require.NoError(t, pub.Ping(ctx))
+}
+
+// Publishes the stream rejects for the message itself can never succeed, so
+// the event is killed on its first attempt.
+func TestNats_StreamRejection_MarksEventDead(t *testing.T) {
+	db, pgConnStr := setupTestPostgres(t)
+	nc, natsURL := setupNats(t)
+
+	js, err := nc.JetStream()
+	require.NoError(t, err)
+	_, err = js.AddStream(&nats_go.StreamConfig{
+		Name:       "RELAY_TESTS_LIMITS",
+		Subjects:   []string{"relay-tests.limits.>"},
+		MaxMsgSize: 512,
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = js.DeleteStream("RELAY_TESTS_LIMITS") })
+	// No max_msg_size, so the 64 KB header limit is the one that applies.
+	_, err = js.AddStream(&nats_go.StreamConfig{
+		Name:     "RELAY_TESTS_HEADERS",
+		Subjects: []string{"relay-tests.headers.>"},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = js.DeleteStream("RELAY_TESTS_HEADERS") })
+
+	setNatsRelayEnv(t, pgConnStr, natsURL)
+	t.Setenv("RETRY_BASE_DELAY", "1m")
+
+	tooLarge := uuid.New()
+	wrongStream := uuid.New()
+	largeHeaders := uuid.New()
+	_, err = db.Exec(`
+		INSERT INTO openoutbox_events (event_id, event_type, payload, headers)
+		VALUES
+			($1, 'relay-tests.limits.large', $2, '{}'),
+			($3, 'relay-tests.limits.expected', '{}', '{"Nats-Expected-Stream":"OTHER"}'),
+			($4, 'relay-tests.headers.large', '{}', $5)`,
+		tooLarge, []byte(strings.Repeat("x", 1024)), wrongStream,
+		largeHeaders, fmt.Sprintf(`{"big":%q}`, strings.Repeat("x", 70*1024)))
+	require.NoError(t, err)
+
+	startEngineFor(t, 30*time.Second)
+
+	for id, wantErr := range map[uuid.UUID]string{
+		tooLarge:     "message size exceeds maximum allowed",
+		wrongStream:  "expected stream does not match",
+		largeHeaders: "header size exceeds maximum allowed",
+	} {
+		var (
+			status    string
+			attempts  int
+			lastError *string
+		)
+		require.Eventually(t, func() bool {
+			err := db.QueryRow(
+				"SELECT status, attempts, last_error FROM openoutbox_events WHERE event_id = $1",
+				id,
+			).Scan(&status, &attempts, &lastError)
+			return err == nil && attempts == 1
+		}, 20*time.Second, 50*time.Millisecond, wantErr)
+		assert.Equal(t, "DEAD", status, wantErr)
+		require.NotNil(t, lastError)
+		assert.Contains(t, *lastError, wantErr)
+	}
 }

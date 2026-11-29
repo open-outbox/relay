@@ -16,6 +16,7 @@ To enable the NATS publisher, set the following environment variables.
 | `PUBLISHER_TYPE` | Must be set to `nats`. | `nats` |
 | `PUBLISHER_URL` | The NATS server connection string. | `nats://localhost:4222` |
 | `NATS_PUBLISH_TIMEOUT` | Max time to wait for a JetStream ACK. | `5s` |
+| `NATS_CONNECTION_TIMEOUT` | Max time to wait for the connection to the server. | `5s` |
 
 ---
 
@@ -31,6 +32,8 @@ The `headers` column is sent as NATS message headers, converted as described in 
 NATS header names are case-sensitive, so a user header matching either name in any case is replaced rather than sent alongside it.
 
 Header names must be printable ASCII without spaces or colons, since NATS writes headers as `Name: value` lines. An event with any other name is marked `DEAD` with `INVALID_HEADERS`.
+
+Headers starting with `Nats-Batch-` are also rejected with `INVALID_HEADERS`. They belong to JetStream batch publishing, which the Relay doesn't support: it publishes each event on its own, so it can't store one atomically with others.
 
 ---
 
@@ -48,3 +51,37 @@ If your database `event_type` is `order.created`, the Relay will publish to that
 ```bash
 # Create a stream via NATS CLI
 nats stream add ORDERS --subjects "order.*" --storage file --retention limits
+```
+
+---
+
+## Subjects
+
+The `event_type` must be a single literal subject: tokens separated by dots, with no empty tokens, no whitespace
+and no `*` or `>` wildcards. An event with any other `event_type` is marked `DEAD`, and its `last_error` says
+what is wrong with the subject.
+
+---
+
+## Error Handling
+
+A failure that only this event can hit marks it `DEAD` on the first attempt, so the other events keep flowing:
+
+* the `event_type` is not a valid subject;
+* the message is larger than the server's `max_payload` or the stream's `max_msg_size`, or its headers are over 64 KB;
+* a `Nats-Expected-*` header in `headers` doesn't match the stream, such as `Nats-Expected-Stream`;
+* a per-message TTL (`Nats-TTL`), counter (`Nats-Incr`) or schedule (`Nats-Schedule`) header is invalid, or the
+  stream doesn't allow that feature.
+
+Failures that would hit every event are retried with backoff, including a missing stream, disabled JetStream,
+permission errors, rate limits and timeouts. Marking them `DEAD` would send the whole outbox to `DEAD` over one configuration
+mistake, and fixing them doesn't need any change to the events.
+
+<Aside type="caution" title="Retries are limited">
+Each retry counts as an attempt. An event whose subject no stream covers is retried until it reaches
+[`RETRY_MAX_ATTEMPTS`](/reference/configuration#retry_max_attempts) and is then marked `DEAD`. Create the stream
+before that, and the waiting events are delivered.
+</Aside>
+
+A missing stream, or JetStream disabled for the Relay's account, shows up in `last_error` as
+`no response from stream`.
