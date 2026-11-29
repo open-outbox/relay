@@ -282,22 +282,23 @@ func (n *Publisher) Ping(_ context.Context) error {
 // JetStream, are not listed: they stay retryable, so a configuration mistake
 // does not move the whole outbox to DEAD.
 //
-// The names are the server's constants from nats-server's errors.json. The
-// jetstream package exports only a few of them, so the codes are listed as
-// numbers. A retry after a lost ack is not affected by the header checks:
+// Codes the jetstream package exports use its constants. The others are
+// numbers, named after the server's constants in nats-server's errors.json.
+//
+// A retry after a lost ack is not affected by the header checks:
 // the server answers a Nats-Msg-Id it has already stored with a duplicate
 // ack before it checks them, as long as the retry falls inside the stream's
 // duplicate window.
 var permanentErrorCodes = map[jetstream.ErrorCode]struct{}{
 	// Size limits.
-	10054: {}, // JSStreamMessageExceedsMaximumErr: larger than the stream's max_msg_size
+	jetstream.JSErrCodeStreamMessageExceedsMaximum: {}, // larger than the stream's max_msg_size
 	10097: {}, // JSStreamHeaderExceedsMaximumErr: headers larger than 64 KB
 
 	// Nats-Expected-* headers that do not match the stream.
 	10060: {}, // JSStreamNotMatchErr: Nats-Expected-Stream
 	10070: {}, // JSStreamWrongLastMsgIDErrF: Nats-Expected-Last-Msg-Id
-	10071: {}, // JSStreamWrongLastSequenceErrF: Nats-Expected-Last-(Subject-)Sequence
-	10164: {}, // JSStreamWrongLastSequenceConstantErr: the same, on replicated streams
+	jetstream.JSErrCodeStreamWrongLastSequence:         {}, // Nats-Expected-Last-(Subject-)Sequence
+	jetstream.JSErrCodeStreamWrongLastSequenceConstant: {}, // the same, on replicated streams
 	10193: {}, // JSStreamExpectedLastSeqPerSubjectInvalid: subject given without a sequence
 
 	// Per-message TTL (Nats-TTL).
@@ -311,14 +312,14 @@ var permanentErrorCodes = map[jetstream.ErrorCode]struct{}{
 	10171: {}, // JSMessageIncrInvalidErr
 
 	// Message schedules (Nats-Schedule-*).
-	10188: {}, // JSMessageSchedulesDisabledErr
-	10189: {}, // JSMessageSchedulesPatternInvalidErr
-	10190: {}, // JSMessageSchedulesTargetInvalidErr
-	10191: {}, // JSMessageSchedulesTTLInvalidErr
-	10192: {}, // JSMessageSchedulesRollupInvalidErr
-	10203: {}, // JSMessageSchedulesSourceInvalidErr
-	10212: {}, // JSMessageSchedulesSchedulerInvalidErr
-	10223: {}, // JSMessageSchedulesTimeZoneInvalidErr
+	jetstream.JSErrCodeMessageSchedulesDisabled: {},
+	jetstream.JSErrCodeSchedulePatternInvalid:   {},
+	jetstream.JSErrCodeScheduleTargetInvalid:    {},
+	jetstream.JSErrCodeScheduleTTLInvalid:       {},
+	jetstream.JSErrCodeScheduleRollupInvalid:    {},
+	jetstream.JSErrCodeScheduleSourceInvalid:    {},
+	10212:                                       {}, // JSMessageSchedulesSchedulerInvalidErr
+	10223:                                       {}, // JSMessageSchedulesTimeZoneInvalidErr
 
 	// Nats-Stream-Source on a message that was not sourced from another stream.
 	10227: {}, // JSMessageSourceHdrNotAllowedErr
