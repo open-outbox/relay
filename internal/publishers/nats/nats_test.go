@@ -89,6 +89,15 @@ func TestPublisher_BeforeConnect(t *testing.T) {
 	assert.NoError(t, p.Close(context.Background()), "Close without a connection")
 }
 
+// A zero timeout would fail every publish, and every Ping, which would keep
+// the engine paused for good.
+func TestNew_RejectsNonPositiveTimeouts(t *testing.T) {
+	_, err := New("nats://127.0.0.1:1", 0, time.Second)
+	assert.ErrorContains(t, err, "publish timeout")
+	_, err = New("nats://127.0.0.1:1", time.Second, -time.Second)
+	assert.ErrorContains(t, err, "connection timeout")
+}
+
 // After Close the engine's health loop must not reopen the connection.
 func TestPublisher_ConnectAfterClose(t *testing.T) {
 	p, err := New("nats://127.0.0.1:1", time.Second, time.Second)

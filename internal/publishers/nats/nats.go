@@ -47,6 +47,14 @@ func New(url string, publishTimeout, connectionTimeout time.Duration) (*Publishe
 	if url == "" {
 		return nil, errors.New("nats url is required")
 	}
+	if publishTimeout <= 0 {
+		return nil, fmt.Errorf("nats publish timeout must be positive, got %s", publishTimeout)
+	}
+	if connectionTimeout <= 0 {
+		return nil, fmt.Errorf(
+			"nats connection timeout must be positive, got %s", connectionTimeout,
+		)
+	}
 
 	return &Publisher{
 		url:               url,
@@ -83,6 +91,7 @@ func (n *Publisher) Connect(_ context.Context) error {
 		nats.Name("Open-Outbox-Relay"),
 		nats.MaxReconnects(-1),
 		nats.IgnoreAuthErrorAbort(),
+		nats.PingInterval(pingInterval),
 	)
 	if err != nil {
 		return fmt.Errorf("nats connection failed: %w", err)
@@ -258,16 +267,33 @@ func (n *Publisher) Close(_ context.Context) error {
 	return nil
 }
 
-// Ping reports whether the connection to the NATS server is up. It only
-// reads the connection's state: reconnecting is left to the client and the
-// engine, so health checks have no side effects.
-func (n *Publisher) Ping(_ context.Context) error {
+// pingInterval is how often nats.go pings the server on its own. It
+// reconnects after MaxPingsOut (2) pings go unanswered, so a connection that
+// stops responding without being closed is replaced within 40-60s. With the
+// default of 2 minutes, that takes 4-6 minutes.
+const pingInterval = 20 * time.Second
+
+// Ping reports whether the NATS server answers. It checks the connection's
+// status, then makes one round trip over it: a connection whose server stops
+// answering without closing it, as after a network partition, still reports
+// CONNECTED until nats.go's own pings time out.
+//
+// Ping never reconnects, so health checks have no side effects. The round
+// trip is limited to the connection timeout, since the engine calls Ping with
+// a context that has no deadline.
+func (n *Publisher) Ping(ctx context.Context) error {
 	s := n.session.Load()
 	if s == nil {
 		return errNotConnected
 	}
 	if status := s.conn.Status(); status != nats.CONNECTED {
 		return fmt.Errorf("nats connection status is %s", status.String())
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, n.connectionTimeout)
+	defer cancel()
+	if err := s.conn.FlushWithContext(ctx); err != nil {
+		return fmt.Errorf("nats server did not answer: %w", err)
 	}
 	return nil
 }

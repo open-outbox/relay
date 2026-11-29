@@ -159,6 +159,10 @@ func startNats(ctx context.Context) (string, testcontainers.Container, error) {
 			conf.Cmd = []string{"-js"}
 		}),
 	)
+	if c == nil {
+		// Not wrapped in the interface, so callers' nil checks work.
+		return "", nil, err
+	}
 	if err != nil {
 		return "", c, err
 	}
