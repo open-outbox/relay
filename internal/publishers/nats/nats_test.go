@@ -76,7 +76,7 @@ func TestNewMsg_InvalidHeaders(t *testing.T) {
 // Before Connect there is no session: Publish must return a retryable
 // error instead of dereferencing a nil connection, and Ping must fail.
 func TestPublisher_BeforeConnect(t *testing.T) {
-	p, err := New("nats://127.0.0.1:1", time.Second, time.Second)
+	p, err := New("nats://127.0.0.1:1", time.Second, time.Second, nil)
 	require.NoError(t, err)
 
 	err = p.Publish(context.Background(), relay.Event{ID: uuid.New(), Type: "orders.v1"})
@@ -92,15 +92,15 @@ func TestPublisher_BeforeConnect(t *testing.T) {
 // A zero timeout would fail every publish, and every Ping, which would keep
 // the engine paused for good.
 func TestNew_RejectsNonPositiveTimeouts(t *testing.T) {
-	_, err := New("nats://127.0.0.1:1", 0, time.Second)
+	_, err := New("nats://127.0.0.1:1", 0, time.Second, nil)
 	assert.ErrorContains(t, err, "publish timeout")
-	_, err = New("nats://127.0.0.1:1", time.Second, -time.Second)
+	_, err = New("nats://127.0.0.1:1", time.Second, -time.Second, nil)
 	assert.ErrorContains(t, err, "connection timeout")
 }
 
 // After Close the engine's health loop must not reopen the connection.
 func TestPublisher_ConnectAfterClose(t *testing.T) {
-	p, err := New("nats://127.0.0.1:1", time.Second, time.Second)
+	p, err := New("nats://127.0.0.1:1", time.Second, time.Second, nil)
 	require.NoError(t, err)
 	require.NoError(t, p.Close(context.Background()))
 	assert.ErrorIs(t, p.Connect(context.Background()), errPublisherClosed)
@@ -132,7 +132,7 @@ func TestValidateSubject(t *testing.T) {
 // The subject is checked before the connection: an invalid one can never
 // be published, so it is permanent even while disconnected.
 func TestPublish_InvalidSubjectIsPermanent(t *testing.T) {
-	p, err := New("nats://127.0.0.1:1", time.Second, time.Second)
+	p, err := New("nats://127.0.0.1:1", time.Second, time.Second, nil)
 	require.NoError(t, err)
 
 	err = p.Publish(context.Background(), relay.Event{ID: uuid.New(), Type: "orders.*"})
@@ -185,5 +185,7 @@ func TestIsNatsErrorRetryable(t *testing.T) {
 func TestPublishErrorCode(t *testing.T) {
 	assert.Equal(t, "NATS_NO_STREAM",
 		publishErrorCode(fmt.Errorf("wrapped: %w", jetstream.ErrNoStreamResponse)))
-	assert.Equal(t, "NATS_JS_PUBLISH_ERROR", publishErrorCode(context.DeadlineExceeded))
+	assert.Equal(t, "NATS_PUBLISH_TIMEOUT",
+		publishErrorCode(fmt.Errorf("wrapped: %w", context.DeadlineExceeded)))
+	assert.Equal(t, "NATS_JS_PUBLISH_ERROR", publishErrorCode(nats.ErrConnectionClosed))
 }

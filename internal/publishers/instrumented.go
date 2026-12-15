@@ -74,11 +74,16 @@ func (i *Instrumented) Publish(ctx context.Context, event relay.Event) error {
 		span.SetStatus(codes.Error, err.Error())
 
 		if !errors.Is(err, context.Canceled) {
-			i.logger.Warn("publish failed",
+			fields := []zap.Field{
 				zap.String("event_id", event.ID.String()),
 				zap.String("type", event.Type),
 				zap.Error(err),
-			)
+			}
+			var pubErr *relay.PublishError
+			if errors.As(err, &pubErr) && pubErr.Code != "" {
+				fields = append(fields, zap.String("error_code", pubErr.Code))
+			}
+			i.logger.Warn("publish failed", fields...)
 		}
 	} else {
 		span.SetStatus(codes.Ok, "success")

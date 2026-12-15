@@ -28,7 +28,7 @@ func TestNats_PingFailsWhileServerDoesNotAnswer(t *testing.T) {
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = docker.Close() })
 
-	pub, err := natspub.New(url, time.Second, time.Second)
+	pub, err := natspub.New(url, time.Second, time.Second, nil)
 	require.NoError(t, err)
 	require.NoError(t, pub.Connect(ctx))
 	t.Cleanup(func() { _ = pub.Close(ctx) })

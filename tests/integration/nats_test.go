@@ -6,6 +6,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -19,6 +20,9 @@ import (
 	"github.com/testcontainers/testcontainers-go"
 	tcnats "github.com/testcontainers/testcontainers-go/modules/nats"
 	"github.com/testcontainers/testcontainers-go/wait"
+	"go.uber.org/zap"
+	"go.uber.org/zap/zapcore"
+	"go.uber.org/zap/zaptest/observer"
 
 	"github.com/open-outbox/relay/internal/container"
 	natspub "github.com/open-outbox/relay/internal/publishers/nats"
@@ -154,7 +158,7 @@ func TestNats_RecoversAfterRepeatedAuthFailures(t *testing.T) {
 	srv := setupNatsWithPassword(t, "first")
 	srv.addStream(t, "first", "RELAY_TESTS_AUTH", "relay-tests.auth.>")
 
-	pub, err := natspub.New(srv.url("first"), 2*time.Second, 2*time.Second)
+	pub, err := natspub.New(srv.url("first"), 2*time.Second, 2*time.Second, nil)
 	require.NoError(t, err)
 	require.NoError(t, pub.Connect(ctx))
 	t.Cleanup(func() { _ = pub.Close(context.Background()) })
@@ -275,7 +279,7 @@ func TestNats_ConcurrentUseDuringConnect(t *testing.T) {
 	_, url := setupNats(t)
 	ctx := context.Background()
 
-	pub, err := natspub.New(url, time.Second, time.Second)
+	pub, err := natspub.New(url, time.Second, time.Second, nil)
 	require.NoError(t, err)
 	t.Cleanup(func() { _ = pub.Close(ctx) })
 
@@ -357,4 +361,47 @@ func TestNats_StreamRejection_MarksEventDead(t *testing.T) {
 		require.NotNil(t, lastError)
 		assert.Contains(t, *lastError, wantErr)
 	}
+}
+
+// TestNats_DeniedPublish_LogsPermissionViolation checks what a publish the
+// server denies looks like. The server never answers it, so the publish
+// times out: the error points to the log, which has the server's reason.
+// That reason used to go to stderr alone.
+func TestNats_DeniedPublish_LogsPermissionViolation(t *testing.T) {
+	ctx := context.Background()
+	nc, natsURL := setupNats(t)
+
+	js, err := nc.JetStream()
+	require.NoError(t, err)
+	_, err = js.AddStream(&nats_go.StreamConfig{
+		Name:     "RELAY_TESTS_DENIED",
+		Subjects: []string{natsDeniedSubjects},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { _ = js.DeleteStream("RELAY_TESTS_DENIED") })
+
+	u, err := url.Parse(natsURL)
+	require.NoError(t, err)
+	u.User = url.UserPassword(natsLimitedUser, natsLimitedUser)
+
+	core, logs := observer.New(zapcore.InfoLevel)
+	pub, err := natspub.New(u.String(), time.Second, time.Second, zap.New(core))
+	require.NoError(t, err)
+	require.NoError(t, pub.Connect(ctx))
+	t.Cleanup(func() { _ = pub.Close(ctx) })
+
+	err = pub.Publish(ctx, relay.Event{
+		ID: uuid.New(), Type: "relay-tests.denied.v1", Payload: []byte(`{}`),
+	})
+
+	var pubErr *relay.PublishError
+	require.ErrorAs(t, err, &pubErr)
+	assert.Equal(t, "NATS_PUBLISH_TIMEOUT", pubErr.Code)
+	assert.True(t, pubErr.IsRetryable, "permissions are fixed on the server")
+	assert.Contains(t, err.Error(), "may not be allowed to publish")
+
+	violations := logs.FilterMessage("nats server reported an error").All()
+	require.Len(t, violations, 1, "the violation is logged, not printed to stderr")
+	assert.Contains(t, violations[0].ContextMap()["error"],
+		`Permissions Violation for Publish to "relay-tests.denied.v1"`)
 }

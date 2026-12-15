@@ -85,3 +85,20 @@ before that, and the waiting events are delivered.
 
 A missing stream, or JetStream disabled for the Relay's account, shows up in `last_error` as
 `no response from stream`.
+
+A publish that gets no acknowledgement within `NATS_PUBLISH_TIMEOUT` fails with the code `NATS_PUBLISH_TIMEOUT`, and
+the event is retried. Besides a slow or unreachable server, this is what a missing permission looks like: the NATS
+server never answers a publish the Relay's user isn't allowed to make. The server's reason, such as
+`Permissions Violation for Publish to "<subject>"`, is in the Relay's log as `nats server reported an error`.
+
+## Logging
+
+Connection events from the NATS client are written to the Relay's log with `"module": "nats"`:
+
+| Event | Level |
+|---|---|
+| The server reports an error, such as a permissions violation | `warn` |
+| The connection is lost and the client starts reconnecting | `warn` |
+| The connection is restored | `info` |
+| A reconnect attempt fails | `debug` |
+| The connection is closed after a fatal server error, and is reopened on the next health check | `warn` |
