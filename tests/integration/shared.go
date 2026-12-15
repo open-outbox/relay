@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -152,11 +153,37 @@ func startConsul(ctx context.Context) (string, testcontainers.Container, error) 
 	return endpoint, c, err
 }
 
+// natsConfig lets clients without credentials in as a user with every
+// permission, so tests connect as before. Tests that need a publish to be
+// denied log in as natsLimitedUser, which may not publish to
+// natsDeniedSubjects.
+const (
+	natsConfigPath     = "/etc/nats/relay-tests.conf"
+	natsLimitedUser    = "limited"
+	natsDeniedSubjects = "relay-tests.denied.>"
+	natsConfig         = `port: 4222
+jetstream { store_dir: /tmp/jetstream }
+authorization {
+  users = [
+    { user: default, password: default }
+    { user: ` + natsLimitedUser + `, password: ` + natsLimitedUser + `,
+      permissions: { publish: { deny: ["` + natsDeniedSubjects + `"] } } }
+  ]
+}
+no_auth_user: default
+`
+)
+
 func startNats(ctx context.Context) (string, testcontainers.Container, error) {
 	c, err := nats.Run(ctx, natsImage,
+		testcontainers.WithFiles(testcontainers.ContainerFile{
+			Reader:            strings.NewReader(natsConfig),
+			ContainerFilePath: natsConfigPath,
+			FileMode:          0o644,
+		}),
 		testcontainers.WithWaitStrategy(wait.ForLog("Server is ready")),
 		testcontainers.WithConfigModifier(func(conf *dockercontainer.Config) {
-			conf.Cmd = []string{"-js"}
+			conf.Cmd = []string{"-c", natsConfigPath}
 		}),
 	)
 	if c == nil {

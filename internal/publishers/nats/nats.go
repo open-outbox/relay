@@ -14,6 +14,7 @@ import (
 	"github.com/nats-io/nats.go/jetstream"
 	"github.com/open-outbox/relay/internal/relay"
 	"github.com/open-outbox/relay/internal/utils"
+	"go.uber.org/zap"
 )
 
 // Publisher is a JetStream-powered publisher for At-Least-Once delivery.
@@ -23,9 +24,12 @@ type Publisher struct {
 	url               string
 	connectionTimeout time.Duration
 	publishTimeout    time.Duration
+	logger            *zap.Logger
 
+	// mu serializes Connect and Close. closed is atomic as well, because the
+	// closed handler reads it from nats.go's callback goroutine.
 	mu      sync.Mutex
-	closed  bool
+	closed  atomic.Bool
 	session atomic.Pointer[session]
 }
 
@@ -42,7 +46,12 @@ var (
 )
 
 // New builds a new NATS publisher. No connection is opened here; call Connect.
-func New(url string, publishTimeout, connectionTimeout time.Duration) (*Publisher, error) {
+// Connection events are logged to logger; nil discards them.
+func New(
+	url string,
+	publishTimeout, connectionTimeout time.Duration,
+	logger *zap.Logger,
+) (*Publisher, error) {
 
 	if url == "" {
 		return nil, errors.New("nats url is required")
@@ -56,10 +65,15 @@ func New(url string, publishTimeout, connectionTimeout time.Duration) (*Publishe
 		)
 	}
 
+	if logger == nil {
+		logger = zap.NewNop()
+	}
+
 	return &Publisher{
 		url:               url,
 		publishTimeout:    publishTimeout,
 		connectionTimeout: connectionTimeout,
+		logger:            logger,
 	}, nil
 }
 
@@ -78,21 +92,21 @@ func (n *Publisher) Connect(_ context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	if n.closed {
+	if n.closed.Load() {
 		return errPublisherClosed
 	}
 	if s := n.session.Load(); s != nil && !s.conn.IsClosed() {
 		return nil
 	}
 
-	nc, err := nats.Connect(
-		n.url,
+	opts := append([]nats.Option{
 		nats.Timeout(n.connectionTimeout),
 		nats.Name("Open-Outbox-Relay"),
 		nats.MaxReconnects(-1),
 		nats.IgnoreAuthErrorAbort(),
 		nats.PingInterval(pingInterval),
-	)
+	}, n.connectionHandlers()...)
+	nc, err := nats.Connect(n.url, opts...)
 	if err != nil {
 		return fmt.Errorf("nats connection failed: %w", err)
 	}
@@ -138,11 +152,23 @@ func (n *Publisher) Publish(ctx context.Context, event relay.Event) error {
 	defer cancel()
 
 	if _, err := s.js.PublishMsg(pubCtx, msg); err != nil {
-		return &relay.PublishError{
+		pubErr := &relay.PublishError{
 			Err:         fmt.Errorf("jetstream publish failed: %w", err),
 			IsRetryable: isNatsErrorRetryable(err),
 			Code:        publishErrorCode(err),
 		}
+		// The server never answers a publish it denies, so a missing
+		// permission also ends here. The reason is only in the log.
+		if errors.Is(err, context.DeadlineExceeded) {
+			pubErr.Err = fmt.Errorf(
+				"jetstream publish failed: no acknowledgement within %s: the server "+
+					"may be slow or unreachable, or the Relay's NATS user may not be "+
+					"allowed to publish to %q (look for a permissions violation in the "+
+					"Relay's log): %w",
+				n.publishTimeout, msg.Subject, err,
+			)
+		}
+		return pubErr
 	}
 	return nil
 }
@@ -153,6 +179,9 @@ func publishErrorCode(err error) string {
 	// account: the two look the same at publish time.
 	if errors.Is(err, jetstream.ErrNoStreamResponse) {
 		return "NATS_NO_STREAM"
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		return "NATS_PUBLISH_TIMEOUT"
 	}
 	return "NATS_JS_PUBLISH_ERROR"
 }
@@ -260,7 +289,7 @@ func (n *Publisher) Close(_ context.Context) error {
 	n.mu.Lock()
 	defer n.mu.Unlock()
 
-	n.closed = true
+	n.closed.Store(true)
 	if s := n.session.Load(); s != nil {
 		s.conn.Close()
 	}
